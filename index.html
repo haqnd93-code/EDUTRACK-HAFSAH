@@ -12,6 +12,8 @@
     </script>
     <script src="https://cdn.sheetjs.com/xlsx-0.20.2/package/dist/xlsx.full.min.js">
     </script>
+    <script src="https://www.gstatic.com/firebasejs/12.12.1/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/12.12.1/firebase-firestore-compat.js"></script>
 
     <style>
         :root { --primary: #6366f1; --success: #10b981; --warning: #f59e0b; --danger: #ef4444; --bg: #f1f5f9; --text: #1e293b; --border: #e2e8f0; }
@@ -916,7 +918,7 @@ function getCurrentExamNames() {
         let currentBMEditStudent = null, currentBMEditExam = null;
 // Untuk menyimpan nama peperiksaan tersuai bagi setiap tingkatan
 let examNamesCustom = {}; // format: { "Tingkatan 5": ["UP1", "PPSA", "TOV", "SPM"], "Tingkatan 4": [...], "Tingkatan 3": [...] }
-// Daftar peperiksaan yang telah dijalankan (disimpan secara tempatan)
+// Daftar peperiksaan yang telah dijalankan (disimpan ke Firebase)
 let completedExams = {}; // format: { "Tingkatan 5": ["UP1", "PPSA"], "Tingkatan 4": ["UP1"], ... }
 let adminSystemLock = { mode: "manual", enabled: false, untilDate: "", startAt: "", endAt: "" };
 const ADMIN_AREA_PASSWORD = "9876";
@@ -925,11 +927,31 @@ const MASTER_LOGIN_PASSWORD = "931014";
 let adminSessionUnlocked = false;
 const ADMIN_REMINDER_WINDOW_MS = 24 * 60 * 60 * 1000; // 24 jam sebelum tamat
 const ADMIN_REMINDER_ALERT_COOLDOWN_MS = 60 * 60 * 1000; // popup setiap 1 jam
-// ===== STORAGE ENGINE (RAW - localStorage sahaja) =====
-// Data disimpan pada pelayar/peranti ini sahaja. Tiada sambungan ke awan / Firebase.
-const LOCAL_STORAGE_KEY = "et_state_v1";
-let stateLoaded = false;
-let saveTimer = null;
+// ===== STORAGE ENGINE (Firebase Firestore) =====
+// Data dikongsi antara semua peranti melalui Firestore (projek: edutrack-hafsah).
+const FIREBASE_CONFIG = {
+    apiKey: "AIzaSyBeSLnLu4h04R2nIAq6X-qxMNKgb2-ZR3g",
+    authDomain: "edutrack-hafsah.firebaseapp.com",
+    projectId: "edutrack-hafsah",
+    storageBucket: "edutrack-hafsah.firebasestorage.app",
+    messagingSenderId: "811993241301",
+    appId: "1:811993241301:web:5380409a6fe236ff6f345c",
+    measurementId: "G-QTGT7LQBM4"
+};
+const FIRESTORE_COLLECTION = "edutrack_shared";
+const FIRESTORE_DOC_ID = "main_state_v1";
+const LEGACY_LOCAL_KEY = "et_state_v1";   // kunci localStorage lama (hanya untuk migrasi sekali)
+const FIRESTORE_DOC_WARN_BYTES = 900000;  // had dokumen Firestore ialah 1 MB
+let firebaseApp = null;
+let firestoreDb = null;
+let cloudDocRef = null;
+let cloudSyncReady = false;
+let cloudHydrated = false;
+let cloudSyncUnsubscribe = null;
+let cloudSaveTimer = null;
+let lastSavedPayloadHash = "";
+let isApplyingRemoteState = false;
+let cloudWarned = false;
 
 // Fungsi untuk dapatkan peperiksaan yang telah dijalankan sahaja
 function getCompletedExams() {
@@ -1153,7 +1175,7 @@ getCurrentExamNames = function() {
     return originalGetExamNames();
 };
 
-        // Storage: localStorage (raw)
+        // Storage: Firebase Firestore
 // Fungsi untuk mendapatkan gred berdasarkan markah (Gred SPM sebenar)
 function getGredSPM(marks, tingkatan) {
     // Gred SPM hanya untuk Tingkatan 4 dan 5
@@ -1295,56 +1317,166 @@ function lihatPemetaanExam() {
         }
 
         // ---------------------------------------------------------------
-        // PENYIMPANAN SETEMPAT (RAW) - localStorage sahaja, tiada sambungan awan
+        // PENYIMPANAN AWAN (Firestore) - dikongsi antara semua peranti
         // ---------------------------------------------------------------
-        // Semua data disimpan dalam satu kunci localStorage pada pelayar/peranti ini.
-        // Data TIDAK dikongsi antara peranti. Gunakan Sandaran/Pulih dalam Tetapan
-        // untuk memindahkan data ke peranti lain.
-        let storageWarned = false;
-        function persistState(payload) {
+        // Dokumen: edutrack_shared/main_state_v1 -> { payload: {...}, updatedAt }
+        function cloudAlertOnce(msg) {
+            if (cloudWarned) return;
+            cloudWarned = true;
+            alert(msg);
+        }
+
+        // JSON dengan susunan kunci tetap, supaya perbandingan data tidak terkeliru oleh turutan kunci Firestore
+        function stableStringify(v) {
+            if (Array.isArray(v)) return "[" + v.map(stableStringify).join(",") + "]";
+            if (v && typeof v === "object") {
+                return "{" + Object.keys(v).sort().map(k => JSON.stringify(k) + ":" + stableStringify(v[k])).join(",") + "}";
+            }
+            return JSON.stringify(v);
+        }
+
+        function initFirebaseIfNeeded() {
+            if (cloudSyncReady && cloudDocRef) return true;
+            if (!window.firebase || !window.firebase.firestore) {
+                console.error("Firebase Firestore tidak tersedia.");
+                return false;
+            }
             try {
-                localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(payload));
+                firebaseApp = firebase.apps.length ? firebase.app() : firebase.initializeApp(FIREBASE_CONFIG);
+                firestoreDb = firebaseApp.firestore();
+                cloudDocRef = firestoreDb.collection(FIRESTORE_COLLECTION).doc(FIRESTORE_DOC_ID);
+                cloudSyncReady = true;
+                return true;
             } catch (err) {
-                console.error("Gagal simpan data setempat:", err);
-                if (!storageWarned) {
-                    storageWarned = true;
-                    alert("Gagal menyimpan data pada peranti ini (storan penuh atau disekat). Sila buat sandaran data segera.");
+                console.error("Gagal inisialisasi Firebase:", err);
+                return false;
+            }
+        }
+
+        // Data lama dalam localStorage peranti ini (jika ada) - dipindahkan ke Firestore sekali sahaja
+        function readLegacyLocalPayload() {
+            try {
+                if (typeof localStorage === "undefined") return null;
+                let local = safeParseJSON(localStorage.getItem(LEGACY_LOCAL_KEY), null);
+                return (local && typeof local === "object") ? local : null;
+            } catch (e) { return null; }
+        }
+
+        function clearLegacyLocalPayload() {
+            try { localStorage.removeItem(LEGACY_LOCAL_KEY); } catch (e) { }
+        }
+
+        async function loadCloudState() {
+            cloudHydrated = false;
+            if (!initFirebaseIfNeeded()) {
+                cloudAlertOnce("Tidak dapat bersambung ke Firebase. Semak sambungan internet, kemudian muat semula halaman. Perubahan tidak akan disimpan sehingga sambungan berjaya.");
+                return;
+            }
+            try {
+                let snapshot = await cloudDocRef.get();
+                if (snapshot.exists && snapshot.data() && snapshot.data().payload) {
+                    applyStatePayload(snapshot.data().payload);
+                    migrateAllDataKeysByYear();
+                    // data awan sudah ada: data localStorage lama tidak diperlukan lagi
+                    clearLegacyLocalPayload();
+                } else {
+                    // Dokumen awan belum wujud: pindahkan data localStorage lama (jika ada)
+                    let legacy = readLegacyLocalPayload();
+                    if (legacy) {
+                        applyStatePayload(legacy);
+                        migrateAllDataKeysByYear();
+                        await cloudDocRef.set({
+                            payload: JSON.parse(JSON.stringify(buildStatePayload())),
+                            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+                        });
+                        clearLegacyLocalPayload(); // dipadam hanya selepas berjaya disimpan ke awan
+                    }
                 }
+                lastSavedPayloadHash = stableStringify(JSON.parse(JSON.stringify(buildStatePayload())));
+                cloudHydrated = true;   // simpan dibenarkan hanya selepas data awan berjaya dimuat
+                startCloudRealtimeSync();
+            } catch (err) {
+                // JANGAN benarkan simpan (cloudHydrated kekal false) supaya data awan tidak ditimpa dengan data kosong
+                console.error("Gagal muat data Firebase:", err);
+                cloudAlertOnce("Gagal memuat data daripada Firebase (" + (err && err.code || "ralat") + "). Semak sambungan internet dan peraturan (rules) Firestore, kemudian muat semula halaman.");
             }
-            return Promise.resolve();
         }
 
-        function loadLocalState() {
-            stateLoaded = false;
-            let local = null;
-            try { local = safeParseJSON(localStorage.getItem(LOCAL_STORAGE_KEY), null); } catch (e) { }
-            if (local) {
-                applyStatePayload(local);
-                migrateAllDataKeysByYear();
-            }
-            stateLoaded = true;
+        function startCloudRealtimeSync() {
+            if (!cloudSyncReady || !cloudDocRef || cloudSyncUnsubscribe) return;
+            cloudSyncUnsubscribe = cloudDocRef.onSnapshot(snapshot => {
+                if (!snapshot.exists) return;
+                if (snapshot.metadata && snapshot.metadata.hasPendingWrites) return; // gema tulisan sendiri
+                let data = snapshot.data() || {};
+                if (!data.payload) return;
+                let incomingHash = stableStringify(data.payload);
+                if (incomingHash === lastSavedPayloadHash) return;
+                // Ada perubahan belum disimpan pada peranti ini: jangan ditimpa
+                if (cloudSaveTimer) return;
+                isApplyingRemoteState = true;
+                try {
+                    applyStatePayload(data.payload);
+                    lastSavedPayloadHash = incomingHash;
+                } finally {
+                    isApplyingRemoteState = false;
+                }
+                refreshSelectors();
+                refreshSettingsSelects();
+                renderCurrentPage();
+                applyAdminSettingsUI();
+                setSystemControlsLocked();
+                maybeNotifyGuruAdminExpiry();
+            }, err => {
+                console.error("Gagal realtime sync Firebase:", err);
+            });
         }
 
-        function queueSave(immediate) {
-            if (!stateLoaded) return;
-            let saveNow = () => { saveTimer = null; persistState(buildStatePayload()); };
-            if (saveTimer) {
-                clearTimeout(saveTimer);
-                saveTimer = null;
+        async function persistCloudState(payload, payloadHash) {
+            if (!cloudSyncReady || !cloudDocRef) return;
+            try {
+                // set() tanpa merge: supaya data yang dipadam (kelas, murid, dll.) turut dipadam di awan
+                await cloudDocRef.set({
+                    payload: payload,
+                    updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+                });
+                lastSavedPayloadHash = payloadHash;
+            } catch (err) {
+                console.error("Gagal simpan data Firebase:", err);
+                cloudAlertOnce("Gagal menyimpan data ke Firebase (" + (err && err.code || "ralat") + "). Semak sambungan internet dan peraturan (rules) Firestore. Perubahan terkini mungkin belum disimpan.");
+            }
+        }
+
+        function queueCloudSave(immediate) {
+            if (isApplyingRemoteState || !cloudHydrated) return;
+            if (!initFirebaseIfNeeded()) return;
+            let saveNow = async () => {
+                cloudSaveTimer = null;
+                // payload dibina semasa menyimpan, supaya sentiasa data terkini
+                let payload = JSON.parse(JSON.stringify(buildStatePayload())); // buang nilai undefined (Firestore tidak menerimanya)
+                let payloadHash = stableStringify(payload);
+                if (payloadHash === lastSavedPayloadHash) return;
+                if (payloadHash.length > FIRESTORE_DOC_WARN_BYTES) {
+                    cloudAlertOnce("Amaran: saiz data hampir mencapai had 1 MB satu dokumen Firestore. Sila buat sandaran dan hubungi pembangun sebelum menambah lebih banyak data.");
+                }
+                await persistCloudState(payload, payloadHash);
+            };
+            if (cloudSaveTimer) {
+                clearTimeout(cloudSaveTimer);
+                cloudSaveTimer = null;
             }
             if (immediate) {
                 saveNow();
             } else {
-                saveTimer = setTimeout(saveNow, 450);
+                cloudSaveTimer = setTimeout(saveNow, 450);
             }
         }
 
-        // Pastikan perubahan terakhir disimpan apabila tab ditutup / disembunyikan
+        // Pastikan perubahan terakhir dihantar apabila tab ditutup / disembunyikan
         document.addEventListener("visibilitychange", function () {
-            if (document.visibilityState === "hidden" && saveTimer) queueSave(true);
+            if (document.visibilityState === "hidden" && cloudSaveTimer) queueCloudSave(true);
         });
         window.addEventListener("pagehide", function () {
-            if (saveTimer) queueSave(true);
+            if (cloudSaveTimer) queueCloudSave(true);
         });
 
         function buildDataKey(subject, className, yearOverride) {
@@ -1403,11 +1535,11 @@ function lihatPemetaanExam() {
 
             if (changed) {
                 allData = migrated;
-                queueSave(false);
+                queueCloudSave(false);
             }
         }
         async function loadAll() {
-            loadLocalState();
+            await loadCloudState();
             if (!allYears || allYears.length === 0) allYears = [String(new Date().getFullYear())];
             let currentTing = getCurrentTingkatan();
             if (!completedExams[currentTing] || completedExams[currentTing].length === 0) {
@@ -1417,7 +1549,7 @@ function lihatPemetaanExam() {
         }
 
         function saveAll() {
-            queueSave(false);
+            queueCloudSave(false);
         }
         function initDefaults() {
             if (Object.keys(allData).length > 0) return;
